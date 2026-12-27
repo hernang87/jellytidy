@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""Sort finished downloads into your Jellyfin libraries.
+
+  jellytidy            move finished downloads
+  jellytidy --dry-run  only show what would move
+  jellytidy --fix-tags also fix tags on everything already in the libraries
+
+Episodes -> <shows>/<Show>/Season NN/     Movies -> <movies>/
+The folders are set in ~/.config/jellytidy/config.ini.
+Tags are fixed from the filename, without re-encoding. A file is only replaced by its
+corrected copy after video, audio and subtitles are checked to be identical.
+Never overwrites another download. Unfinished downloads are skipped; run it again later.
+"""
+import argparse, configparser, json, os, re, shutil, subprocess, sys, time, unicodedata
+from pathlib import Path
+
+VIDEO = {'.mkv', '.mp4', '.m4v', '.avi', '.mov', '.ts', '.m2ts', '.wmv', '.webm', '.mpg', '.mpeg'}
+SUBS = {'.srt', '.ass', '.ssa', '.sub', '.idx', '.vtt'}
+PARTIAL = {'.part', '.crdownload', '.!qb', '.!ut', '.aria2', '.download', '.partial', '.utpart', '.bc!', '.opdownload'}
+LANGUAGES = {  # the words that name each language in filenames and video tracks; the key is the code used for new files
+    'en': {'en', 'eng', 'english'},
+    'es': {'es', 'spa', 'esp', 'spanish', 'español', 'espanol', 'castellano', 'latino', 'latin', 'lat'},
+    'pt': {'pt', 'por', 'ptbr', 'portuguese', 'português', 'portugues', 'brazilian'},
+    'fr': {'fr', 'fre', 'fra', 'french', 'français', 'francais'},
+    'it': {'it', 'ita', 'italian', 'italiano'},
+    'de': {'de', 'ger', 'deu', 'german', 'deutsch'}}
+TITLE_WORDS = {*LANGUAGES, 'por'}  # codes that are also ordinary words in titles
+FORCED = {'forced', 'forzado', 'forzados'}
+SETTLE = 120  # seconds without changes before a download counts as finished
+
+EPISODE = [re.compile(p, re.I) for p in (
+    r'(?<![a-z0-9])S(\d{1,2})[ ._-]*E(\d{1,3})(?!\d)',
+    r'(?<![a-z0-9])(\d{1,2})x(\d{2})(?!\d)',
+    r'(?<![a-z])(?:Season|Temporada)[ ._-]*(\d{1,2})[ ._-]*(?:Episode|Episodio|Capitulo|Capítulo|Ep)[ ._-]*(\d{1,3})(?!\d)',
+    r'(?<![a-z])Cap[ ._-]*(\d{1,2})(\d{2})(?!\d)')]
+SEASONISH = re.compile(r'(?<![a-z0-9])(?:S\d{1,2}|Season[ ._-]*\d+|Temporada[ ._-]*\d+|Complete[ ._-]Series|Miniseries)(?![a-z0-9])', re.I)
+YEAR = re.compile(r'(?<!\d)(?:19|20)\d{2}(?!\d)')
+
+JUNK = re.compile(r'\d{3,4}p(?![a-z])|[xh][. ]?26[45]|web-?(?:rip|dl)|blu-?ray|hdtv|www\.|s\d{1,2}e\d{1,3}'
+                  r'|\w\.(?:top|com|to|mx|gg|bz|org|net)(?![a-z0-9])', re.I)
+TEMP = '.jellytidy-'
+
+CONFIG = Path.home() / '.config/jellytidy/config.ini'
+SAMPLE = """[jellytidy]
+downloads = ~/Downloads/Complete
+shows = ~/Media/Shows
+movies = ~/Media/Movies
+subtitle_zips = ~/Downloads
+subtitle_language = en
+"""
+
+nfc = lambda s: unicodedata.normalize('NFC', s)
+
+class SettingsError(Exception):
+    """The settings can't be used; the message says why."""
+
+def inside(path, folder):
+    """Whether path is folder or lies in it. Both must exist."""
+    return any(os.path.samefile(p, folder) for p in (path, *path.parents))
+
+class Settings:
+    def __init__(self, file):
+        if not file.is_file():
+            raise SettingsError(f'No settings yet. Create {file} with your own folders, for example:\n\n{SAMPLE}')
+        ini = configparser.ConfigParser(interpolation=None)  # paths may contain %
+        try:
+            ini.read_string(file.read_text(encoding='utf-8-sig'))
+            values = ini['jellytidy']
+        except (configparser.Error, UnicodeDecodeError, KeyError) as e:
+            raise SettingsError(f'Cannot read {file}: {e if not isinstance(e, KeyError) else "it has no [jellytidy] section"}')
+
+        def folder(name):
+            value = values.get(name, '').strip()
+            if not value:
+                raise SettingsError(f'{name} is missing in {file}')
+            path = Path(value).expanduser()
+            if not path.is_absolute():
+                raise SettingsError(f'{name} must be a full path or start with ~: {value}')
+            if not path.is_dir():
+                raise SettingsError(f'{name} folder not found: {path}')
+            return path.resolve()
+
+        self.downloads, self.shows, self.movies = map(folder, ('downloads', 'shows', 'movies'))
+        self.subtitle_zips = folder('subtitle_zips') if values.get('subtitle_zips', '').strip() else None
+        self.language = values.get('subtitle_language', '').strip().lower()
+        if self.language not in LANGUAGES:
+            raise SettingsError(f'subtitle_language must be one of: {", ".join(LANGUAGES)}')
+        if inside(self.shows, self.movies) or inside(self.movies, self.shows):
+            raise SettingsError('shows and movies must be separate folders, not the same one or one inside the other')
+        for name, library in ('shows', self.shows), ('movies', self.movies):
+            if inside(self.downloads, library):
+                raise SettingsError(f'{name} must not be the downloads folder or contain it')
+            if library.stat().st_dev != self.downloads.stat().st_dev:
+                raise SettingsError(f'{name} is on another disk than downloads, which is not supported')
+
+def load_settings(file):
+    try:
+        return Settings(file.expanduser())
+    except (SettingsError, OSError) as e:
+        sys.exit(str(e))
+
+def episode(name):
+    for rx in EPISODE:
+        m = rx.search(name)
+        if m:
+            return int(m[1]), int(m[2]), name[:m.start()]
+
+def show_name(raw):
+    raw = re.sub(r'^\s*(?:\[[^\]]*\]|www\.\S+?\s+-)\s*', '', raw)
+    raw = re.sub(r'\[[^\]]*(?:\]|$)', ' ', raw)
+    s = re.sub(r'[._\s]+', ' ', raw).strip(' -([')
+    m = re.match(r'(.+?)[ (]+((?:19|20)\d{2})\)?$', s)
+    if m:
+        s = f'{m[1].strip(" -(")} ({m[2]})'
+    s = re.sub(r'[/:\\]', '-', s)
+    return s.title() if s and s == s.lower() else s
+
+def key(name):
+    """Comparable (title, year) so 'the.office' matches 'The Office (2005)'."""
+    m = re.search(r'\((\d{4})\)$', name)
+    title = unicodedata.normalize('NFKD', name[:m.start()] if m else name).casefold()
+    return ''.join(c for c in title if c.isalnum()), m[1] if m else None
+
+def files_in(p):
+    if p.is_file():
+        return [p]
+    return sorted(f for f in p.rglob('*') if f.is_file() and not f.is_symlink() and f.name != '.DS_Store')
+
+def unfinished(files):
+    now = time.time()
+    for f in files:
+        st = f.stat()
+        if f.suffix.lower() in PARTIAL:
+            return 'still downloading'
+        # ctime also changes on rename, e.g. when a client drops its .part suffix
+        if now - max(st.st_mtime, st.st_ctime) < SETTLE:
+            return f'changed less than {SETTLE // 60} min ago'
+        if st.st_size > 50_000_000 and st.st_blocks * 512 < st.st_size * 0.95:
+            return 'file has missing pieces'
+    try:
+        r = subprocess.run(['lsof', '-w', '-F', 'an', '--', *map(str, files)], capture_output=True, text=True, timeout=30)
+    except FileNotFoundError:
+        return 'lsof is not installed; it is needed to check that a download is finished'
+    except (OSError, subprocess.TimeoutExpired):
+        return 'could not check whether it is in use'
+    if re.search(r'^a[wu]', r.stdout, re.M):
+        return 'another app is still writing to it'
+
+def is_sample(f):
+    return bool(re.search(r'(?<![a-z])sample(?![a-z])', f.stem, re.I)) or f.parent.name.lower() in ('sample', 'samples')
+
+def is_extra(f, item):
+    names = {'extras', 'extra', 'featurettes', 'bonus', 'deleted scenes', 'behind the scenes', 'interviews', 'trailers'}
+    return any(d.name.lower() in names for d in f.parents if item in d.parents)
+
+def subtitle_tag(sub, video, language):
+    """Suffix to use beside the video, or None if the subtitle isn't in this language."""
+    stem = sub.stem
+    if stem == video.stem:
+        return '' if sub.parent == video.parent else None
+    ours = stem.startswith(video.stem)
+    # regions as in es-419 and pt-BR say nothing more here
+    rest = stem[len(video.stem):] if ours else re.sub(r'(?<![^\W_])([A-Za-z]{2})-(?:[A-Z]{2}|\d{3})(?![^\W_])', r'\1', stem)
+    words = [w for w in re.split(r'[\W_]+', nfc(rest).lower()) if w]
+    if not ours:  # the end of a name that may hold title words, so short codes only count in last place
+        words = words[-2:]
+        last = [w for w in words if w not in FORCED and not w.isdigit()][-1:]
+        words = [w for w in words if w not in TITLE_WORDS or [w] == last]
+    if LANGUAGES[language] & set(words):
+        return f'.{language}' + ('.forced' if FORCED & set(words) else '')
+
+def probe(f):
+    r = subprocess.run(['ffprobe', '-v', 'error', '-show_format', '-show_streams', '-show_chapters', '-of', 'json', str(f)],
+                       capture_output=True, text=True, check=True)
+    return json.loads(r.stdout)
+
+def tags_of(x):
+    return {k.lower(): v for k, v in x.get('tags', {}).items()}
+
+def content(f, info):
+    """Everything a tag fix must not change."""
+    h = subprocess.run(['ffmpeg', '-v', 'error', '-i', str(f), '-map', '0', '-c', 'copy', '-f', 'streamhash', '-hash', 'md5', '-'],
+                       capture_output=True, text=True, check=True).stdout
+    streams = [(s.get('codec_name'), tags_of(s).get('language', 'und'), s['disposition'],
+                [d for d in s.get('side_data_list', [])]) for s in info['streams']]
+    return h, streams, [(c['start_time'], c['end_time'], tags_of(c).get('title')) for c in info['chapters']]
+
+def tag_changes(f, info, show=None):
+    """ffmpeg options needed to correct the tags; empty when they are already right."""
+    now, opts = tags_of(info['format']), []
+    title = now.get('title', '')
+    if title and (JUNK.search(title) or title in (f.stem, f.name)):
+        opts += ['-metadata', 'title=']
+    if show:
+        season, ep, _ = episode(f.name)
+        want = {'show': show, 'season_number': str(season), 'episode_sort': str(ep)}
+        if f.suffix.lower() in ('.mp4', '.m4v'):
+            want['media_type'] = '10'
+        for k, v in want.items():
+            if now.get(k) != v:
+                opts += ['-metadata', f'{k}={v}']
+    group = re.search(r'-([A-Za-z0-9]+)$', f.stem)
+    for i, s in enumerate(info['streams']):
+        t = tags_of(s).get('title', '')
+        if t and (JUNK.search(t) or group and t.casefold() == group[1].casefold()):
+            opts += [f'-metadata:s:{i}', 'title=']
+    return opts
+
+def fix_tags(src, dst, show=None):
+    """Put src, with corrected tags, at dst (may be src itself).
+
+    Returns (done, note). When done is False nothing was changed."""
+    if src.suffix.lower() not in ('.mkv', '.mp4', '.m4v'):
+        return False, ''
+    tmp = dst.with_name(TEMP + dst.name)
+    try:
+        info = probe(src)
+        opts = tag_changes(src, info, show)
+        if not opts:
+            return False, ''
+        if shutil.disk_usage(dst.parent).free < src.stat().st_size * 1.1:
+            return False, 'tags not fixed: not enough free disk space'
+        # passthrough and explicit dispositions: ffmpeg otherwise switches a subtitle track on by default
+        mux = ['-default_mode', 'passthrough'] if src.suffix.lower() == '.mkv' else ['-movflags', '+faststart', '-strict', 'unofficial']
+        if any(s.get('codec_tag_string') == 'hvc1' for s in info['streams']):
+            mux += ['-tag:v', 'hvc1']
+        for i, s in enumerate(info['streams']):
+            mux += [f'-disposition:{i}', '+'.join(k for k, v in s['disposition'].items() if v) or '0']
+        subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-y', '-i', str(src), '-map', '0', '-c', 'copy', *mux, *opts, str(tmp)],
+                       capture_output=True, text=True, check=True)
+        new = probe(tmp)
+        drift = abs(float(info['format']['duration']) - float(new['format']['duration']))
+        if drift > 0.5 or content(src, info) != content(tmp, new):
+            return False, 'tags not fixed: the corrected copy was not identical, so the original was kept'
+        if tag_changes(src, new, show):
+            return False, 'tags not fixed: this file does not accept them'
+        os.replace(tmp, dst)
+        if src != dst:
+            src.unlink()  # its verified copy is now at dst
+        return True, ''
+    except FileNotFoundError:
+        return False, 'tags not fixed: ffmpeg is not installed'
+    except (subprocess.CalledProcessError, KeyError, ValueError):
+        return False, 'tags not fixed: ffmpeg could not process this file'
+    finally:
+        tmp.unlink(missing_ok=True)
+
+class Sorter:
+    def __init__(self, settings, dry):
+        self.root, self.dry, self.language = settings.downloads, dry, settings.language
+        self.series, self.movies = settings.shows, settings.movies
+        self.shows = [d.name for d in self.series.iterdir() if d.is_dir()]
+        self.claimed, self.moved, self.tagged, self.attention = set(), 0, 0, 0
+
+    def label(self, path):
+        """Path as printed: from the downloads folder, or in full when it is elsewhere."""
+        return path.relative_to(self.root) if self.root in path.parents else path
+
+    def warn(self, what, why):
+        self.attention += 1
+        print(f'  LEFT   {what}\n         {why}')
+
+    def move(self, src, dst, show=None):
+        tag = nfc(str(dst)).casefold()
+        if dst.exists() or tag in self.claimed:
+            self.warn(self.label(src), f'already exists: {self.label(dst)}')
+            return False
+        self.claimed.add(tag)
+        done, note = False, ''
+        if not self.dry:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if show:
+                done, note = fix_tags(src, dst, show)
+            if not done:
+                os.rename(src, dst)
+        self.moved += 1
+        self.tagged += done
+        print(f'  {"WOULD MOVE" if self.dry else "MOVED"}  {src.name}\n         -> {self.label(dst)}'
+              + (' (tags fixed)' if done else '') + (f'\n         {note}' if note else ''), flush=True)
+        return True
+
+    def retag(self, f, show=None):
+        """Fix tags of a file that is already in its final place."""
+        if self.dry:
+            try:
+                if f.suffix.lower() in ('.mkv', '.mp4', '.m4v') and tag_changes(f, probe(f), show):
+                    print(f'  WOULD FIX TAGS  {f.name}')
+            except (OSError, subprocess.CalledProcessError):
+                pass
+            return
+        done, note = fix_tags(f, f, show)
+        self.tagged += done
+        if done or note:
+            print(f'  {"TAGS FIXED" if done else "NOTE"}  {f.name}' + (f'\n         {note}' if note else ''), flush=True)
+
+    def retag_library(self):
+        for base in (self.series, self.movies):
+            for f in files_in(base):
+                if f.suffix.lower() not in VIDEO or f.name.startswith('.'):
+                    continue
+                if base == self.movies:
+                    self.retag(f)
+                elif episode(f.name) and len(f.relative_to(base).parts) > 1:
+                    self.retag(f, nfc(f.relative_to(base).parts[0]))
+
+    def add_movie(self, src):
+        dst = self.movies / src.name
+        if self.move(src, dst) and not self.dry:
+            for f in files_in(dst):
+                if f.suffix.lower() in VIDEO:
+                    self.retag(f)
+
+    def show_folder(self, name):
+        title, year = key(name)
+        for s in self.shows:
+            t, y = key(s)
+            if t == title and (y == year or not y or not year):
+                return s
+        self.shows.append(name)
+        return name
+
+    def add_episode(self, video, item, subs):
+        season, ep, raw = episode(video.name)
+        name = show_name(raw)
+        for d in video.parents:  # nameless files such as S01E02.mkv: use the folder
+            if name or d == self.root:
+                break
+            m = episode(d.name) or SEASONISH.search(d.name)
+            name = show_name(d.name if not m else m[2] if isinstance(m, tuple) else d.name[:m.start()])
+        if not name:
+            return self.warn(self.label(video), 'cannot tell which show this is')
+        show = self.show_folder(name)
+        dest = self.series / show / f'Season {season:02d}'
+        old = video.parent
+        if (dest / video.name).exists():
+            return True
+        if not self.move(video, dest / video.name, nfc(show)):
+            return
+        for s in subs:
+            near = episode(s.name) or episode(s.parent.name)
+            if near and near[:2] == (season, ep) or s.stem == video.stem and s.parent == old:
+                tag = subtitle_tag(s, old / video.name, self.language)
+                target = dest / f'{video.stem}{tag}{s.suffix.lower()}'
+                if tag is not None and nfc(str(target)).casefold() not in self.claimed:
+                    self.move(s, target)
+
+    def sort(self, item):
+        files = files_in(item)
+        videos = [f for f in files if f.suffix.lower() in VIDEO and not is_sample(f)]
+        why = unfinished(files) if videos or any(f.suffix.lower() in PARTIAL for f in files) else None
+        if why:
+            print(f'  WAIT   {item.name}\n         {why}')
+            return
+        if not videos:
+            if any(re.fullmatch(r'\.(rar|zip|7z|r\d\d)', f.suffix.lower()) for f in files):
+                self.warn(item.name, 'compressed download: extract it first')
+            return
+        eps = [v for v in videos if episode(v.name)]
+        rest = [v for v in videos if v not in eps]
+        if not eps:
+            if any(SEASONISH.search(n) for n in {item.name, *(v.name for v in rest)}):
+                return self.warn(item.name, 'looks like a TV show, but the files have no season/episode numbers')
+            main = [v for v in rest if not is_extra(v, item)]
+            if not main:
+                return self.warn(item.name, 'only extras in here, no movie or episodes')
+            if not any(YEAR.search(n) for n in (item.name, *(v.name for v in main))):
+                return self.warn(item.name, 'no year and no season/episode number: add the year to the name if it is a movie')
+            self.add_movie(item)
+            return
+        subs = [f for f in files if f.suffix.lower() in SUBS]
+        dup = sum(bool(self.add_episode(v, item, subs)) for v in eps)
+        if dup:
+            print(f'  SKIP   {item.name}\n         {dup} episode(s) already in your library')
+        for v in rest:  # a movie nested inside a show's folder, or extras
+            box = v.parent
+            if box != item and v.exists() and YEAR.search(box.name) and not any(box in e.parents for e in eps):
+                self.add_movie(box)
+            elif v.exists():
+                self.warn(self.label(v), 'no season/episode number (probably an extra)')
+        if not self.dry and item.is_dir():
+            for d in sorted((d for d in item.rglob('*') if d.is_dir()), reverse=True) + [item]:
+                try:
+                    d.rmdir()  # only ever succeeds on empty folders
+                except OSError:
+                    pass
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('-n', '--dry-run', action='store_true', help='show what would move, change nothing')
+    ap.add_argument('--fix-tags', action='store_true', help='also fix tags of files already in the library')
+    ap.add_argument('--config', type=Path, default=CONFIG, metavar='FILE', help='settings file (default: ~/.config/jellytidy/config.ini)')
+    a = ap.parse_args()
+    settings = load_settings(a.config)
+    s = Sorter(settings, a.dry_run)
+    for item in sorted(settings.downloads.iterdir()):
+        if item.name.startswith('.') or item.is_symlink():
+            continue
+        try:
+            if inside(settings.shows, item) or inside(settings.movies, item):
+                continue  # never sort a library itself
+            s.sort(item)
+        except OSError as e:
+            s.warn(item.name, f'error: {e}')
+    if a.fix_tags:
+        s.retag_library()
+    if s.tagged:
+        print(f'Fixed tags on {s.tagged} file(s).')
+    print(f'{"Would move" if a.dry_run else "Moved"} {s.moved} item(s).' + (f' {s.attention} left for you to check.' if s.attention else ''))
+
+if __name__ == '__main__':
+    main()

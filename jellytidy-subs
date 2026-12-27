@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""Put downloaded subtitles next to their episodes, timed to the actual audio.
+
+  jellytidy-subs            use every zip in your subtitle_zips folder that matches a show you have
+  jellytidy-subs FILE...    use these .zip or .srt files
+  jellytidy-subs --dry-run  measure and report, write nothing
+
+Subtitles made for another release are shifted, also when the shift changes mid-episode.
+With several versions for one episode, the one that fits the audio best is used.
+Only subtitles in your subtitle_language are used, and episodes that already have them are skipped. Unclear matches are left out.
+Zips are never changed, and existing files are never overwritten.
+"""
+import argparse, array, importlib.machinery, importlib.util, itertools, math, operator, os, re, subprocess, sys, unicodedata, zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+_loader = importlib.machinery.SourceFileLoader('jellytidy', str(Path(__file__).resolve().with_name('jellytidy')))
+sb = importlib.util.module_from_spec(importlib.util.spec_from_loader('jellytidy', _loader))
+_loader.exec_module(sb)
+
+STEP = 0.05      # seconds per audio measurement, and the precision of a shift
+REACH = 60       # largest shift tried, in seconds
+# Tuned on 27 subtitles with known timing (fit 7.3 or more) and 108 pairings with a wrong episode (4.6 or less).
+JUMP = 500       # evidence needed before accepting that the shift changes mid-episode
+NEAR, NEAR_JUMP = 5, 250  # changes up to NEAR seconds need less: ad breaks are cut slightly differently
+MIN_FIT = 6      # how clearly the timing found must beat other timings
+LEAD = 0.15      # subtitles normally appear this much before the voice
+MAX_PARTS = 5    # more shift changes than this means it doesn't really fit
+MIN_CUES = 20    # fewer lines can't be timed reliably
+SPEEDS = (1, 25 / 23.976, 23.976 / 25, 25 / 24, 24 / 25)  # frame rate conversions
+MAX_SUB = 5_000_000  # bytes; no real subtitle is larger
+
+STAMP = r'(\d+):(\d\d):(\d\d)[,.](\d{3})'
+TIMES = re.compile(rf'^[ \t]*{STAMP}[ \t]*-->[ \t]*{STAMP}', re.M)
+COMMON = {k: set(v.split()) for k, v in {  # frequent words in dialogue, to recognise the language
+    # without to, do, i, my, we: Polish, Czech and Slovak use those too
+    'en': 'the you and it is that of what this your was are have for he she not be with know just they don',
+    'es': 'que de no la el es en lo un por una con para está pero qué sí muy los se y te mi yo eso',
+    'pt': 'que de não o a é em um uma por com para está mas eu você isso muito os se do da ele ela foi',
+    'fr': 'que de le la les est pas je vous et un une tu il elle ce ça mais pour dans on qui des mon moi',
+    'it': 'che di non il la è un una per con sono ma mi ti si lo ho hai cosa questo della sei io del se',
+    'de': 'ich du das ist nicht die der und es ein eine zu mit wir sie was den auf mir so ja hast bin wie für'}.items()}
+
+class Unclear(Exception):
+    """The subtitle can't be placed with confidence; the message says why."""
+
+def decode(raw):
+    if raw[:2] in (b'\xff\xfe', b'\xfe\xff'):
+        return raw.decode('utf-16')
+    for enc in ('utf-8-sig', 'cp1252', 'latin-1'):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            pass
+
+def is_language(text, language):
+    words = re.findall(r'[^\W\d_]+', unicodedata.normalize('NFC', text).lower())
+    own = COMMON[language]
+    hits = sum(w in own for w in words)
+    # compared with one language at a time: together, the others share too many words with any text
+    return hits > 0.08 * len(words) and all(
+        sum(w in own - other for w in words) > 2 * sum(w in other - own for w in words)
+        for k, other in COMMON.items() if k != language)
+
+def cues(text):
+    """(start, end) of every subtitle, in seconds."""
+    out = []
+    for m in TIMES.finditer(text):
+        g = list(map(int, m.groups()))
+        out.append((g[0] * 3600 + g[1] * 60 + g[2] + g[3] / 1000, g[4] * 3600 + g[5] * 60 + g[6] + g[7] / 1000))
+    return out
+
+def loudness(video):
+    """How much louder than its surroundings each moment of the speech band is."""
+    audio = [s for s in sb.probe(video)['streams'] if s['codec_type'] == 'audio']
+    if not audio:
+        raise Unclear('the video has no audio')
+    # dialogue sits in the centre channel; stereo has none and would give silence
+    centre = audio[0].get('channel_layout', '').startswith(('5.', '6.', '7.'))
+    mix = 'pan=mono|c0=FC,' if centre else 'aformat=channel_layouts=mono,'
+    r = subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-i', str(video), '-map', '0:a:0', '-af',
+                        mix + 'highpass=f=200,lowpass=f=3500,aresample=8000:async=1:first_pts=0', '-f', 's16le', '-'],
+                       capture_output=True, check=True)
+    pcm = array.array('h', r.stdout[:len(r.stdout) // 2 * 2])
+    n = int(8000 * STEP)
+    level = [math.log10(1 + sum(map(operator.mul, w, w)) / len(w)) for w in (pcm[i:i + n] for i in range(0, len(pcm), n))]
+    if not level or max(level) < 2:
+        raise Unclear('the audio is silent')
+    total, half = [0, *itertools.accumulate(level)], int(15 / STEP)
+    flat = []
+    for i, v in enumerate(level):
+        a, b = max(0, i - half), min(len(level), i + half)
+        flat.append(v - (total[b] - total[a]) / (b - a))
+    sd = math.sqrt(sum(v * v for v in flat) / len(flat)) or 1
+    return [v / sd for v in flat]
+
+def nearby_max(run, reach):
+    """For each position, the highest value at most `reach` positions away."""
+    low = [-math.inf]
+    out, width = low * reach + run, 1
+    while width < 2 * reach + 1:  # each round widens the window, up to double
+        step = min(width, 2 * reach + 1 - width)
+        out = list(map(max, out, out[step:] + low * step))
+        width += step
+    return out[:len(run)]
+
+def align(subs, sound):
+    """Find the timing. Returns (fit, speed, [(first cue, shift in seconds), ...])."""
+    reach, near = int(REACH / STEP), int(NEAR / STEP)
+    size, best = 2 * reach + 1, None
+    total = [*[0] * (reach + 1), *itertools.accumulate(sound)]
+    total += [total[-1]] * (reach + 1)
+    for speed in SPEEDS:
+        run, runs, gains = [0] * size, [], []
+        for start, end in subs:
+            i, j = (min(round(t * speed / STEP), len(sound)) for t in (start, end))
+            gain = list(map(operator.sub, total[j:j + size], total[i:i + size]))
+            top, close = max(run) - JUMP, nearby_max(run, near)
+            runs.append(run)
+            gains.append(gain)
+            run = [max(stay, hop - NEAR_JUMP, top) + g for stay, hop, g in zip(run, close, gain)]
+        score = max(run)
+        if not best or score > best[0] + (JUMP if best[1] == 1 else 0):
+            best = score, speed, run.index(score), runs, gains
+    _, speed, k, runs, gains = best
+    parts, end = [], len(subs)
+    gained, spread, sums = 0, 0, [0] * size
+    for c in range(end - 1, -1, -1):
+        sums = list(map(operator.add, sums, gains[c]))
+        run, lo = runs[c], max(0, k - near)
+        close, top = max(run[lo:k + near + 1]), max(run)
+        if c and run[k] >= max(close - NEAR_JUMP, top - JUMP):
+            continue
+        # a part starts here: how far does its shift stand out from all other shifts?
+        mean = sum(sums) / size
+        gained += sums[k] - mean
+        spread += sum((v - mean) ** 2 for v in sums) / size
+        parts.append((c, (k - reach) * STEP))
+        k = run.index(close, lo) if close - NEAR_JUMP >= top - JUMP else run.index(top)
+        sums = [0] * size
+    # each extra part is one more chance to match by luck, so it lowers the fit
+    return gained / math.sqrt(spread or 1) - 0.8 * (len(parts) - 1), speed, parts[::-1]
+
+def refine(subs, sound, speed, parts):
+    """Sharpen each part's shift (up to 1 s) using the moments when speech starts."""
+    total, n, w, out = [0, *itertools.accumulate(sound)], len(sound), int(0.6 / STEP), []
+    upto = lambda i: total[min(n, max(0, i))]
+    for (first, shift), last in zip(parts, [c for c, _ in parts[1:]] + [len(subs)]):
+        starts = [round((s * speed + shift) / STEP) for s, _ in subs[first:last]]
+        rise = lambda d: sum(upto(i + d + w) - 2 * upto(i + d) + upto(i + d - w) for i in starts)
+        reach = int(1 / STEP)
+        out.append((first, shift + max(range(-reach, reach + 1), key=rise) * STEP - LEAD))
+    return out
+
+def retime(text, speed, parts):
+    """Apply the timing. Only the time lines change."""
+    old, new, part = cues(text), [], 0
+    for c, (start, end) in enumerate(old):
+        while part + 1 < len(parts) and parts[part + 1][0] <= c:
+            part += 1
+        new.append([max(0, start * speed + parts[part][1]), max(0, end * speed + parts[part][1])])
+    for c in range(len(new) - 1):  # a jump must not make two lines overlap
+        if old[c][1] <= old[c + 1][0] and new[c][1] > new[c + 1][0] >= new[c][0]:
+            new[c][1] = new[c + 1][0]
+    def stamp(s):
+        ms = round(s * 1000)
+        return f'{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}'
+    order = iter(new)
+    return TIMES.sub(lambda m: ' --> '.join(map(stamp, next(order))), text)
+
+def read_subs(path):
+    """Yield (name, bytes) for each .srt in a zip, or for the .srt itself."""
+    if path.suffix.lower() == '.srt':
+        if path.stat().st_size <= MAX_SUB:
+            yield path.name, path.read_bytes()
+        return
+    with zipfile.ZipFile(path) as z:
+        for i in z.infolist():
+            name = i.filename.rsplit('/', 1)[-1]
+            if name.lower().endswith('.srt') and not name.startswith('.') and i.file_size <= MAX_SUB:
+                yield name, z.read(i)
+
+def identify(name, source):
+    """(show, season, episode) from the subtitle's name, or from the zip's when it has no show name."""
+    ep = sb.episode(name)
+    if not ep:
+        return None
+    show = sb.show_name(ep[2])
+    if not show:
+        m = sb.SEASONISH.search(source) or re.search(r'S\d+E\d+', source, re.I)
+        show = sb.show_name(source[:m.start()]) if m else ''
+    return (show, *ep[:2]) if show else None
+
+class Library:
+    def __init__(self, series):
+        self.shows = {d.name: d for d in series.iterdir() if d.is_dir()}
+        self.cache = {}
+
+    def videos(self, show, season, ep):
+        title, year = sb.key(show)
+        found = []
+        for name, folder in self.shows.items():
+            t, y = sb.key(name)
+            if t != title or (y and year and y != year):
+                continue
+            if name not in self.cache:
+                self.cache[name] = [(sb.episode(f.name)[:2], f) for f in sb.files_in(folder)
+                                    if f.suffix.lower() in sb.VIDEO and not f.name.startswith('.') and sb.episode(f.name)]
+            found += [f for n, f in self.cache[name] if n == (season, ep)]
+        return found
+
+def has_subtitles(video, language):
+    """Full subtitles in this language beside the video or inside it. Forced ones don't count."""
+    for f in video.parent.iterdir():
+        if f.suffix.lower() in sb.SUBS and f.stem.startswith(video.stem + '.'):
+            tag = sb.subtitle_tag(f, video, language)
+            if tag and 'forced' not in tag:
+                return True
+    return any(s['codec_type'] == 'subtitle' and sb.tags_of(s).get('language', '').lower() in sb.LANGUAGES[language]
+               and not s['disposition'].get('forced') for s in sb.probe(video)['streams'])
+
+def place(video, versions, language, dry):
+    """Time every version against the video and write the best one. Returns a description."""
+    sound, results, why = loudness(video), [], []
+    for name, text in versions:
+        fit, speed, parts = align(cues(text), sound)
+        if fit < MIN_FIT or len(parts) > MAX_PARTS:
+            why.append("the timing doesn't match the audio (is it the right episode?)")
+        elif any(abs(s) > REACH - 1 for _, s in parts):
+            why.append(f'it is more than {REACH} seconds off')
+        else:
+            results.append((-round(fit, 1), name, text, speed, refine(cues(text), sound, speed, parts)))
+    if not results:
+        raise Unclear(why[0])
+    fit, name, text, speed, parts = min(results)
+    dst = video.with_name(f'{video.stem}.{language}.srt')
+    if dst.exists():
+        raise Unclear(f'already exists: {dst.name}')
+    if not dry:
+        tmp = dst.with_name(sb.TEMP + dst.name)
+        try:
+            tmp.write_text(retime(text, speed, parts), encoding='utf-8')
+            os.rename(tmp, dst)
+        finally:
+            tmp.unlink(missing_ok=True)
+    times = cues(text)
+    note = f'shifted {parts[0][1]:+.2f}s' + ''.join(
+        f', then {s:+.2f}s from {int(times[c][0] * speed + s) // 60}:{int(times[c][0] * speed + s) % 60:02d}' for c, s in parts[1:])
+    return f'{dst.name}\n         from {name}\n         {note}' + (f', speed x{speed:.4f}' if speed != 1 else '') + f' (fit {-fit})'
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('files', nargs='*', type=Path, metavar='FILE', help='.zip or .srt files (default: the zips in subtitle_zips)')
+    ap.add_argument('-n', '--dry-run', action='store_true', help='measure and report, write nothing')
+    ap.add_argument('--config', type=Path, default=sb.CONFIG, metavar='FILE', help='settings file (default: ~/.config/jellytidy/config.ini)')
+    a = ap.parse_args()
+    settings = sb.load_settings(a.config)
+    if not a.files and not settings.subtitle_zips:
+        sys.exit('Set subtitle_zips in your settings, or name the files to use.')
+    language = settings.language
+    library, left, jobs, skipped = Library(settings.shows), 0, {}, set()
+
+    def leave(what, why):
+        nonlocal left
+        left += 1
+        print(f'  LEFT   {what}\n         {why}', flush=True)
+
+    files = a.files or sorted(p for p in settings.subtitle_zips.glob('*') if p.suffix.lower() == '.zip')
+    for path in files:
+        try:
+            if path.suffix.lower() not in ('.zip', '.srt'):
+                raise Unclear('not a .zip or .srt file')
+            found = list(read_subs(path))
+            if a.files and not found:
+                raise Unclear('no .srt subtitles in it')
+        except (OSError, zipfile.BadZipFile, RuntimeError, NotImplementedError, Unclear) as e:
+            if a.files:
+                leave(path.name, str(e))
+            continue
+        for name, raw in found:
+            who = identify(name, path.stem)
+            videos = library.videos(*who) if who else []
+            if not videos:
+                if a.files:
+                    leave(name, 'no matching episode in your library' if who else 'cannot tell which show and episode this is')
+                continue
+            text = decode(raw).replace('\r\n', '\n').replace('\r', '\n')
+            if len(cues(text)) < MIN_CUES:
+                leave(name, 'too few lines to time it (forced or incomplete subtitles?)')
+            elif not is_language(text, language):
+                leave(name, f'not in the chosen language ({language})')
+            else:
+                for v in videos:
+                    jobs.setdefault(v, []).append((name, text))
+
+    def work(video):
+        try:
+            if has_subtitles(video, language):
+                return 'skip', ''
+            return 'ok', place(video, jobs[video], language, a.dry_run)
+        except Unclear as e:
+            return 'left', str(e)
+        except FileNotFoundError:
+            return 'left', 'ffmpeg is not installed'
+        except (OSError, subprocess.CalledProcessError) as e:
+            return 'left', f'could not process this video: {type(e).__name__}'
+
+    done, order = 0, sorted(jobs)
+    with ThreadPoolExecutor(4) as pool:
+        for video, (state, note) in zip(order, pool.map(work, order)):
+            if state == 'ok':
+                done += 1
+                print(f'  {"WOULD ADD" if a.dry_run else "ADDED"}  {note}', flush=True)
+            elif state == 'left':
+                leave(video.name, note)
+            else:
+                skipped.add(video)
+    if skipped:
+        print(f'  SKIP   {len(skipped)} episode(s) already have subtitles ({language})')
+    print(f'{"Would add" if a.dry_run else "Added"} {done} subtitle(s).' + (f' {left} left for you to check.' if left else ''))
+
+if __name__ == '__main__':
+    main()
