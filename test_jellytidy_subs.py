@@ -1,7 +1,8 @@
 """Run: python3 test_jellytidy_subs.py
 Uses temporary folders and generated audio only; never touches your own files."""
-import array, contextlib, importlib.machinery, importlib.util, io, os, random, shutil, subprocess, sys, tempfile, unittest, wave, zipfile
+import array, contextlib, importlib.machinery, importlib.util, io, os, random, shutil, subprocess, sys, tempfile, time, unittest, wave, zipfile
 from pathlib import Path
+from unittest import mock
 
 sys.dont_write_bytecode = True
 SCRIPT = os.environ.get('JELLYTIDY_SUBS', str(Path(__file__).resolve().with_name('jellytidy-subs')))
@@ -205,7 +206,7 @@ class Finding(Base):
 
     def test_every_language_told_apart(self):
         self.assertEqual(set(DIALOGUE), set(ss.COMMON))
-        self.assertEqual(set(ss.COMMON), set(ss.sb.LANGUAGES))
+        self.assertEqual(set(ss.COMMON), set(ss.jellytidy.LANGUAGES))
         for spoken, text in DIALOGUE.items():
             for language in ss.COMMON:
                 with self.subTest(spoken=spoken, language=language):
@@ -268,10 +269,44 @@ class Safety(Base):
             self.video.with_name(self.video.stem + tag).write_text('x')
         self.assertIn('Added 1', self.run_it())
 
+    def test_subtitles_inside_the_video(self):
+        (self.down / 'inside.srt').write_text('1\n00:00:01,000 --> 00:00:02,000\nHola\n')
+        self.zip({SUB: srt(self.times)})
+        for language, disposition, want in ('spa', '0', 'already have'), ('eng', '0', 'Would add 1'), ('spa', 'forced', 'Would add 1'):
+            with self.subTest(language=language, disposition=disposition):
+                subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', self.made, '-i', self.down / 'inside.srt', '-map', '0', '-map', '1',
+                                '-c', 'copy', '-metadata:s:s:0', f'language={language}', '-disposition:s:0', disposition, self.video], check=True)
+                self.assertIn(want, self.run_it('--dry-run'))
+
+    def test_too_far_off(self):
+        self.zip({SUB: srt(moved(self.times, 59.5))})
+        self.assertNothingAdded('more than 60 seconds off')
+
+    def test_named_files_that_cannot_be_used(self):
+        (self.down / 'notes.txt').write_text('x')
+        self.assertNothingAdded('LEFT   notes.txt\n         not a .zip or .srt file', self.down / 'notes.txt')
+        self.assertNothingAdded('no .srt subtitles in it', self.zip({'readme.txt': 'x'}))
+        self.assertNothingAdded('cannot tell which show', self.zip({'subtitle.srt': srt(self.times)}, 'x.zip'))
+
     def test_broken_zip(self):
         (self.down / 'bad.zip').write_text('no')
         self.assertNothingAdded('Added 0')
         self.assertNothingAdded('LEFT   bad.zip', self.down / 'bad.zip')
+
+    def test_interrupting_stops_the_remaining_videos(self):
+        for number in range(10, 30):
+            (self.season / f'The.Show.S01E{number}.mkv').write_text('x')
+        self.zip({f'The.Show.S01E{number}.srt': srt(self.times) for number in range(10, 30)})
+        started = []
+
+        def interrupted(video, language):
+            started.append(video)
+            time.sleep(0.05)
+            raise KeyboardInterrupt
+
+        with mock.patch.object(ss, 'has_subtitles', interrupted), self.assertRaises(KeyboardInterrupt):
+            self.run_it()
+        self.assertLess(len(started), 20)
 
     def test_second_run_changes_nothing(self):
         self.zip({SUB: srt(self.times)})

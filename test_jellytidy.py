@@ -100,6 +100,32 @@ class Shows(Base):
     def test_show_name_from_folder(self):
         self.check('Fargo Season 2/S02E03.mkv', 'Shows/Fargo/Season 02/S02E03.mkv')
 
+    def test_show_name_from_nearest_named_folder(self):
+        for folder, show in {'Fargo.S02E03.1080p': 'Fargo', 'Fargo': 'Fargo', 'The.Wire.S02/Season 2': 'The Wire'}.items():
+            with self.subTest(folder):
+                self.add(f'{folder}/S02E03.mkv')
+                self.run_it()
+                self.assertEqual(self.tree(), {f'Shows/{show}/Season 02/S02E03.mkv': f'{folder}/S02E03.mkv'})
+                shutil.rmtree(self.root / 'Shows' / show)
+
+    def test_episode_without_any_show_name_is_left(self):
+        self.add('S02E03.mkv')
+        self.assertIn('LEFT   S02E03.mkv\n         cannot tell which show this is', self.run_it())
+        self.assertEqual(set(self.tree()), {'S02E03.mkv'})
+
+    def test_same_episode_twice_in_one_download(self):
+        self.add('Show.S01/a/Show.S01E01.mkv', 'Show.S01/b/Show.S01E01.mkv')
+        self.assertIn('LEFT   Show.S01/b/Show.S01E01.mkv\n         already exists', self.run_it('--dry-run'))
+        self.assertIn('1 episode(s) already in your library', self.run_it())
+        self.assertEqual(self.tree(), {'Shows/Show/Season 01/Show.S01E01.mkv': 'Show.S01/a/Show.S01E01.mkv',
+                                       'Show.S01/b/Show.S01E01.mkv': 'Show.S01/b/Show.S01E01.mkv'})
+
+    def test_two_subtitles_with_one_target_keep_the_second(self):
+        d, n = 'Show.S01', 'Show.S01E01'
+        self.add(f'{d}/{n}.mkv', f'{d}/Subs/{n}/2_Spanish.srt', f'{d}/Subs/{n}/3_Spanish.srt')
+        self.assertIn('Moved 2 item(s).\n', self.run_it())
+        self.assertEqual(self.tree()[f'{d}/Subs/{n}/3_Spanish.srt'], f'{d}/Subs/{n}/3_Spanish.srt')
+
     def test_only_chosen_subtitles_follow(self):
         d, n = 'Show.S01', 'Show.S01E01.1080p'
         self.add(f'{d}/{n}.mkv', f'{d}/Subs/{n}/{n}.eng.srt', f'{d}/Subs/{n}/3_Spanish.srt')
@@ -365,6 +391,25 @@ class Tags(Base):
         f = self.root / 'Shows/Show/Season 03/Show.S03E01.mkv'
         self.assertEqual(f.read_bytes(), self.made['.mkv'].read_bytes())
         self.assertEqual(len(self.tree_names()), 1)
+
+    def assertMovedWithOldTags(self, reason):
+        self.video('Show.S03E01.mkv')
+        self.assertIn(f'\n         tags not fixed: {reason}', self.run_it())
+        moved = self.root / 'Shows/Show/Season 03/Show.S03E01.mkv'
+        self.assertEqual(moved.read_bytes(), self.made['.mkv'].read_bytes())
+        self.assertEqual(self.tree_names(), ['Show.S03E01.mkv'])
+
+    def test_too_little_disk_space(self):
+        with mock.patch.object(sb.shutil, 'disk_usage', return_value=mock.Mock(free=10)):
+            self.assertMovedWithOldTags('not enough free disk space')
+
+    def test_file_that_does_not_accept_tags(self):
+        with mock.patch.object(sb, 'tag_changes', return_value=['-metadata', 'comment=x']):
+            self.assertMovedWithOldTags('this file does not accept them')
+
+    def test_ffmpeg_failure(self):
+        with mock.patch.object(sb, 'tag_changes', return_value=['-no-such-option']):
+            self.assertMovedWithOldTags('ffmpeg could not process this file')
 
     def test_what_counts_as_identical(self):
         a = ['0, 10, abc'], [('h264', 'und', {}, [])], [(0.0, 60.0, 'Intro'), (60.0, 90.0, 'End')]

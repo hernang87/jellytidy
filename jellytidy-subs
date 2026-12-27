@@ -10,315 +10,541 @@ With several versions for one episode, the one that fits the audio best is used.
 Only subtitles in your subtitle_language are used, and episodes that already have them are skipped. Unclear matches are left out.
 Zips are never changed, and existing files are never overwritten.
 """
-import argparse, array, importlib.machinery, importlib.util, itertools, math, operator, os, re, subprocess, sys, unicodedata, zipfile
+import argparse
+import array
+import importlib.machinery
+import importlib.util
+import math
+import operator
+import os
+import re
+import subprocess
+import sys
+import unicodedata
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from itertools import accumulate
 from pathlib import Path
+from typing import NamedTuple
 
-sys.dont_write_bytecode = True
-_loader = importlib.machinery.SourceFileLoader('jellytidy', str(Path(__file__).resolve().with_name('jellytidy')))
-sb = importlib.util.module_from_spec(importlib.util.spec_from_loader('jellytidy', _loader))
-_loader.exec_module(sb)
 
-STEP = 0.05      # seconds per audio measurement, and the precision of a shift
-REACH = 60       # largest shift tried, in seconds
-# Tuned on 27 subtitles with known timing (fit 7.3 or more) and 108 pairings with a wrong episode (4.6 or less).
-JUMP = 500       # evidence needed before accepting that the shift changes mid-episode
-NEAR, NEAR_JUMP = 5, 250  # changes up to NEAR seconds need less: ad breaks are cut slightly differently
-MIN_FIT = 6      # how clearly the timing found must beat other timings
-LEAD = 0.15      # subtitles normally appear this much before the voice
-MAX_PARTS = 5    # more shift changes than this means it doesn't really fit
-MIN_CUES = 20    # fewer lines can't be timed reliably
-SPEEDS = (1, 25 / 23.976, 23.976 / 25, 25 / 24, 24 / 25)  # frame rate conversions
-MAX_SUB = 5_000_000  # bytes; no real subtitle is larger
+def load_jellytidy():
+    """Import the jellytidy script next to this one; it has no .py ending, so plain import can't."""
+    sys.dont_write_bytecode = True
+    path = Path(__file__).resolve().with_name('jellytidy')
+    loader = importlib.machinery.SourceFileLoader('jellytidy', str(path))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader('jellytidy', loader))
+    loader.exec_module(module)
+    return module
 
+
+jellytidy = load_jellytidy()
+
+
+class Unclear(Exception):
+    """The subtitle can't be placed with confidence; the message says why."""
+
+
+# ---------------------------------------------------------------- Subtitle text
+
+MIN_CUES = 20  # fewer lines can't be timed reliably
 STAMP = r'(\d+):(\d\d):(\d\d)[,.](\d{3})'
 TIMES = re.compile(rf'^[ \t]*{STAMP}[ \t]*-->[ \t]*{STAMP}', re.M)
-COMMON = {k: set(v.split()) for k, v in {  # frequent words in dialogue, to recognise the language
-    # without to, do, i, my, we: Polish, Czech and Slovak use those too
+
+# Frequent words in dialogue, to recognise the language.
+# English leaves out to, do, i, my, we: Polish, Czech and Slovak use those too.
+COMMON = {language: set(words.split()) for language, words in {
     'en': 'the you and it is that of what this your was are have for he she not be with know just they don',
     'es': 'que de no la el es en lo un por una con para está pero qué sí muy los se y te mi yo eso',
     'pt': 'que de não o a é em um uma por com para está mas eu você isso muito os se do da ele ela foi',
     'fr': 'que de le la les est pas je vous et un une tu il elle ce ça mais pour dans on qui des mon moi',
     'it': 'che di non il la è un una per con sono ma mi ti si lo ho hai cosa questo della sei io del se',
-    'de': 'ich du das ist nicht die der und es ein eine zu mit wir sie was den auf mir so ja hast bin wie für'}.items()}
+    'de': 'ich du das ist nicht die der und es ein eine zu mit wir sie was den auf mir so ja hast bin wie für',
+}.items()}
 
-class Unclear(Exception):
-    """The subtitle can't be placed with confidence; the message says why."""
 
 def decode(raw):
-    if raw[:2] in (b'\xff\xfe', b'\xfe\xff'):
+    """The text of a subtitle file, whatever encoding it uses."""
+    if raw.startswith((b'\xff\xfe', b'\xfe\xff')):
         return raw.decode('utf-16')
-    for enc in ('utf-8-sig', 'cp1252', 'latin-1'):
+    for encoding in ('utf-8-sig', 'cp1252'):
         try:
-            return raw.decode(enc)
+            return raw.decode(encoding)
         except UnicodeDecodeError:
             pass
+    return raw.decode('latin-1')  # accepts any bytes
+
 
 def is_language(text, language):
     words = re.findall(r'[^\W\d_]+', unicodedata.normalize('NFC', text).lower())
-    own = COMMON[language]
-    hits = sum(w in own for w in words)
+
+    def count(vocabulary):
+        return sum(word in vocabulary for word in words)
+
+    ours = COMMON[language]
+    if count(ours) <= 0.08 * len(words):
+        return False
     # compared with one language at a time: together, the others share too many words with any text
-    return hits > 0.08 * len(words) and all(
-        sum(w in own - other for w in words) > 2 * sum(w in other - own for w in words)
-        for k, other in COMMON.items() if k != language)
+    others = [vocabulary for name, vocabulary in COMMON.items() if name != language]
+    return all(count(ours - other) > 2 * count(other - ours) for other in others)
+
 
 def cues(text):
     """(start, end) of every subtitle, in seconds."""
-    out = []
-    for m in TIMES.finditer(text):
-        g = list(map(int, m.groups()))
-        out.append((g[0] * 3600 + g[1] * 60 + g[2] + g[3] / 1000, g[4] * 3600 + g[5] * 60 + g[6] + g[7] / 1000))
-    return out
+    times = []
+    for match in TIMES.finditer(text):
+        numbers = [int(number) for number in match.groups()]
+        times.append((to_seconds(*numbers[:4]), to_seconds(*numbers[4:])))
+    return times
+
+
+def to_seconds(hours, minutes, seconds, milliseconds):
+    return hours * 3600 + minutes * 60 + seconds + milliseconds / 1000
+
+
+def to_stamp(time):
+    """Seconds as written in an .srt file: 00:01:02,345."""
+    seconds, milliseconds = divmod(round(time * 1000), 1000)
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    return f'{hours:02d}:{minutes:02d}:{seconds:02d},{milliseconds:03d}'
+
+
+def retime(text, speed, parts):
+    """Apply the timing found by align(). Only the time lines change."""
+    old, new = cues(text), []
+    shift_from = dict(parts)  # first cue of each part -> its shift
+    shift = 0
+    for number, (start, end) in enumerate(old):
+        shift = shift_from.get(number, shift)
+        new.append((max(0, start * speed + shift), max(0, end * speed + shift)))
+
+    for number in range(len(new) - 1):  # a changed shift must not make two lines overlap
+        start, end = new[number]
+        next_start = new[number + 1][0]
+        overlapped_before = old[number][1] > old[number + 1][0]
+        if not overlapped_before and start <= next_start < end:
+            new[number] = start, next_start
+
+    remaining = iter(new)
+    return TIMES.sub(lambda match: ' --> '.join(map(to_stamp, next(remaining))), text)
+
+
+# ---------------------------------------------------------------- Listening to the video
+
+STEP = 0.05         # seconds per audio measurement, and the precision of a shift
+SAMPLE_RATE = 8000  # audio samples per second
+SURROUNDINGS = 15   # seconds before and after a moment that it is compared with
+
 
 def loudness(video):
     """How much louder than its surroundings each moment of the speech band is."""
-    audio = [s for s in sb.probe(video)['streams'] if s['codec_type'] == 'audio']
-    if not audio:
+    samples = speech_samples(video)
+    size = int(SAMPLE_RATE * STEP)
+    windows = [samples[i:i + size] for i in range(0, len(samples), size)]
+    levels = [math.log10(1 + sum(v * v for v in window) / len(window)) for window in windows]
+    if not levels or max(levels) < 2:
+        raise Unclear('the audio is silent')
+
+    totals = [0, *accumulate(levels)]  # totals[b] - totals[a] is the sum of levels[a:b]
+    reach = int(SURROUNDINGS / STEP)
+    contrast = []
+    for i, level in enumerate(levels):
+        first, last = max(0, i - reach), min(len(levels), i + reach)
+        contrast.append(level - (totals[last] - totals[first]) / (last - first))
+    spread = math.sqrt(sum(v * v for v in contrast) / len(contrast)) or 1
+    return [v / spread for v in contrast]
+
+
+def speech_samples(video):
+    """The video's first audio track as numbers, reduced to the frequencies of speech."""
+    tracks = [s for s in jellytidy.probe(video)['streams'] if s['codec_type'] == 'audio']
+    if not tracks:
         raise Unclear('the video has no audio')
     # dialogue sits in the centre channel; stereo has none and would give silence
-    centre = audio[0].get('channel_layout', '').startswith(('5.', '6.', '7.'))
-    mix = 'pan=mono|c0=FC,' if centre else 'aformat=channel_layouts=mono,'
-    r = subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-i', str(video), '-map', '0:a:0', '-af',
-                        mix + 'highpass=f=200,lowpass=f=3500,aresample=8000:async=1:first_pts=0', '-f', 's16le', '-'],
-                       capture_output=True, check=True)
-    pcm = array.array('h', r.stdout[:len(r.stdout) // 2 * 2])
-    n = int(8000 * STEP)
-    level = [math.log10(1 + sum(map(operator.mul, w, w)) / len(w)) for w in (pcm[i:i + n] for i in range(0, len(pcm), n))]
-    if not level or max(level) < 2:
-        raise Unclear('the audio is silent')
-    total, half = [0, *itertools.accumulate(level)], int(15 / STEP)
-    flat = []
-    for i, v in enumerate(level):
-        a, b = max(0, i - half), min(len(level), i + half)
-        flat.append(v - (total[b] - total[a]) / (b - a))
-    sd = math.sqrt(sum(v * v for v in flat) / len(flat)) or 1
-    return [v / sd for v in flat]
+    has_centre = tracks[0].get('channel_layout', '').startswith(('5.', '6.', '7.'))
+    to_mono = 'pan=mono|c0=FC' if has_centre else 'aformat=channel_layouts=mono'
+    filters = f'{to_mono},highpass=f=200,lowpass=f=3500,aresample={SAMPLE_RATE}:async=1:first_pts=0'
+    audio = subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-i', str(video), '-map', '0:a:0',
+                            '-af', filters, '-f', 's16le', '-'], capture_output=True, check=True).stdout
+    whole_samples = len(audio) // 2 * 2  # two bytes each
+    return array.array('h', audio[:whole_samples])
 
-def nearby_max(run, reach):
-    """For each position, the highest value at most `reach` positions away."""
-    low = [-math.inf]
-    out, width = low * reach + run, 1
-    while width < 2 * reach + 1:  # each round widens the window, up to double
-        step = min(width, 2 * reach + 1 - width)
-        out = list(map(max, out, out[step:] + low * step))
-        width += step
-    return out[:len(run)]
+
+# ---------------------------------------------------------------- Finding the timing
+#
+# A good timing puts the subtitles on the loud moments. Every shift from -REACH to +REACH is
+# scored: a cue scores the loudness of the audio it would cover. The shift may change between
+# two cues, as after an ad break, but each change costs points, so it needs real evidence.
+# The best path through all cues and shifts is found with dynamic programming:
+# score_shifts() goes forward, trace_parts() walks back from the best end.
+
+REACH = 60  # largest shift tried, in seconds
+# Tuned on 27 subtitles with known timing (fit 7.3 or more) and 108 pairings with a wrong episode (4.6 or less).
+JUMP = 500  # evidence needed before accepting that the shift changes mid-episode
+NEAR, NEAR_JUMP = 5, 250  # changes up to NEAR seconds need less: ad breaks are cut slightly differently
+MIN_FIT = 6      # how clearly the timing found must beat other timings
+LEAD = 0.15      # subtitles normally appear this much before the voice
+MAX_PARTS = 5    # more shift changes than this means it doesn't really fit
+SPEEDS = (1, 25 / 23.976, 23.976 / 25, 25 / 24, 24 / 25)  # frame rate conversions
+
+# The same distances counted in steps. A shift is stored as its index: 0 is -REACH, REACH_STEPS is none.
+REACH_STEPS = int(REACH / STEP)
+NEAR_STEPS = int(NEAR / STEP)
+SHIFTS = 2 * REACH_STEPS + 1
+
 
 def align(subs, sound):
     """Find the timing. Returns (fit, speed, [(first cue, shift in seconds), ...])."""
-    reach, near = int(REACH / STEP), int(NEAR / STEP)
-    size, best = 2 * reach + 1, None
-    total = [*[0] * (reach + 1), *itertools.accumulate(sound)]
-    total += [total[-1]] * (reach + 1)
+    best_score, best_speed = -math.inf, None
     for speed in SPEEDS:
-        run, runs, gains = [0] * size, [], []
-        for start, end in subs:
-            i, j = (min(round(t * speed / STEP), len(sound)) for t in (start, end))
-            gain = list(map(operator.sub, total[j:j + size], total[i:i + size]))
-            top, close = max(run) - JUMP, nearby_max(run, near)
-            runs.append(run)
-            gains.append(gain)
-            run = [max(stay, hop - NEAR_JUMP, top) + g for stay, hop, g in zip(run, close, gain)]
-        score = max(run)
-        if not best or score > best[0] + (JUMP if best[1] == 1 else 0):
-            best = score, speed, run.index(score), runs, gains
-    _, speed, k, runs, gains = best
-    parts, end = [], len(subs)
-    gained, spread, sums = 0, 0, [0] * size
-    for c in range(end - 1, -1, -1):
-        sums = list(map(operator.add, sums, gains[c]))
-        run, lo = runs[c], max(0, k - near)
-        close, top = max(run[lo:k + near + 1]), max(run)
-        if c and run[k] >= max(close - NEAR_JUMP, top - JUMP):
-            continue
+        scores, history, gains = score_shifts(subs, sound, speed)
+        score = max(scores)
+        # the first speed is the normal one; another must be clearly better to replace it
+        margin = JUMP if best_speed == 1 else 0
+        if score > best_score + margin:
+            best_score, best_speed = score, speed
+            best_path = history, gains, scores.index(score)
+    fit, parts = trace_parts(*best_path)
+    return fit, best_speed, parts
+
+
+def score_shifts(subs, sound, speed):
+    """Score every shift, cue by cue. Returns (final scores, scores before each cue, gains of each cue)."""
+    # totals[b] - totals[a] is the loudness between two moments; the padding allows shifts past the ends
+    totals = [*[0] * (REACH_STEPS + 1), *accumulate(sound)]
+    totals += [totals[-1]] * (REACH_STEPS + 1)
+    scores = [0] * SHIFTS
+    history, gains = [], []
+    for start, end in subs:
+        first = min(round(start * speed / STEP), len(sound))
+        last = min(round(end * speed / STEP), len(sound))
+        gain = list(map(operator.sub, totals[last:last + SHIFTS], totals[first:first + SHIFTS]))
+        history.append(scores)
+        gains.append(gain)
+        after_jump = max(scores) - JUMP
+        scores = [max(same_shift, nearby - NEAR_JUMP, after_jump) + g
+                  for same_shift, nearby, g in zip(scores, nearby_max(scores, NEAR_STEPS), gain)]
+    return scores, history, gains
+
+
+def nearby_max(values, reach):
+    """For each position, the highest value at most `reach` positions away."""
+    # The window doubles each round, which is about six times faster than max() over every window.
+    nothing = [-math.inf]
+    highest = nothing * reach + values
+    width, full_width = 1, 2 * reach + 1
+    while width < full_width:
+        step = min(width, full_width - width)
+        highest = list(map(max, highest, highest[step:] + nothing * step))
+        width += step
+    return highest[:len(values)]
+
+
+def trace_parts(history, gains, shift):
+    """Walk back from the best final shift. Returns (fit, parts), with the parts as in align()."""
+    parts = []
+    gained = spread = 0
+    part_gains = [0] * SHIFTS  # what each shift would have scored over the current part
+    for cue in reversed(range(len(gains))):
+        part_gains = list(map(operator.add, part_gains, gains[cue]))
+        scores = history[cue]
+        lowest_nearby = max(0, shift - NEAR_STEPS)
+        best_nearby = max(scores[lowest_nearby:shift + NEAR_STEPS + 1])
+        best_anywhere = max(scores)
+        score_after_jump = max(best_nearby - NEAR_JUMP, best_anywhere - JUMP)
+        if cue > 0 and scores[shift] >= score_after_jump:
+            continue  # the shift was the same for the cue before
+
         # a part starts here: how far does its shift stand out from all other shifts?
-        mean = sum(sums) / size
-        gained += sums[k] - mean
-        spread += sum((v - mean) ** 2 for v in sums) / size
-        parts.append((c, (k - reach) * STEP))
-        k = run.index(close, lo) if close - NEAR_JUMP >= top - JUMP else run.index(top)
-        sums = [0] * size
+        parts.append((cue, (shift - REACH_STEPS) * STEP))
+        mean = sum(part_gains) / SHIFTS
+        gained += part_gains[shift] - mean
+        spread += sum((v - mean) ** 2 for v in part_gains) / SHIFTS
+        part_gains = [0] * SHIFTS
+        if best_nearby - NEAR_JUMP >= best_anywhere - JUMP:
+            shift = scores.index(best_nearby, lowest_nearby)
+        else:
+            shift = scores.index(best_anywhere)
     # each extra part is one more chance to match by luck, so it lowers the fit
-    return gained / math.sqrt(spread or 1) - 0.8 * (len(parts) - 1), speed, parts[::-1]
+    fit = gained / math.sqrt(spread or 1) - 0.8 * (len(parts) - 1)
+    return fit, parts[::-1]
+
 
 def refine(subs, sound, speed, parts):
     """Sharpen each part's shift (up to 1 s) using the moments when speech starts."""
-    total, n, w, out = [0, *itertools.accumulate(sound)], len(sound), int(0.6 / STEP), []
-    upto = lambda i: total[min(n, max(0, i))]
-    for (first, shift), last in zip(parts, [c for c, _ in parts[1:]] + [len(subs)]):
-        starts = [round((s * speed + shift) / STEP) for s, _ in subs[first:last]]
-        rise = lambda d: sum(upto(i + d + w) - 2 * upto(i + d) + upto(i + d - w) for i in starts)
-        reach = int(1 / STEP)
-        out.append((first, shift + max(range(-reach, reach + 1), key=rise) * STEP - LEAD))
-    return out
+    totals = [0, *accumulate(sound)]
+    window = int(0.6 / STEP)
+    reach = int(1 / STEP)
 
-def retime(text, speed, parts):
-    """Apply the timing. Only the time lines change."""
-    old, new, part = cues(text), [], 0
-    for c, (start, end) in enumerate(old):
-        while part + 1 < len(parts) and parts[part + 1][0] <= c:
-            part += 1
-        new.append([max(0, start * speed + parts[part][1]), max(0, end * speed + parts[part][1])])
-    for c in range(len(new) - 1):  # a jump must not make two lines overlap
-        if old[c][1] <= old[c + 1][0] and new[c][1] > new[c + 1][0] >= new[c][0]:
-            new[c][1] = new[c + 1][0]
-    def stamp(s):
-        ms = round(s * 1000)
-        return f'{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}'
-    order = iter(new)
-    return TIMES.sub(lambda m: ' --> '.join(map(stamp, next(order))), text)
+    def loudness_until(moment):
+        return totals[min(len(sound), max(0, moment))]
+
+    def rise(moment):
+        """How much louder it is just after this moment than just before."""
+        return loudness_until(moment + window) - 2 * loudness_until(moment) + loudness_until(moment - window)
+
+    refined = []
+    ends = [first for first, _ in parts[1:]] + [len(subs)]
+    for (first, shift), end in zip(parts, ends):
+        starts = [round((start * speed + shift) / STEP) for start, _ in subs[first:end]]
+        correction = max(range(-reach, reach + 1), key=lambda c: sum(rise(start + c) for start in starts))
+        refined.append((first, shift + correction * STEP - LEAD))
+    return refined
+
+
+# ---------------------------------------------------------------- Downloads and library
+
+MAX_SUB = 5_000_000  # bytes; no real subtitle is larger
+
 
 def read_subs(path):
-    """Yield (name, bytes) for each .srt in a zip, or for the .srt itself."""
-    if path.suffix.lower() == '.srt':
-        if path.stat().st_size <= MAX_SUB:
-            yield path.name, path.read_bytes()
-        return
-    with zipfile.ZipFile(path) as z:
-        for i in z.infolist():
-            name = i.filename.rsplit('/', 1)[-1]
-            if name.lower().endswith('.srt') and not name.startswith('.') and i.file_size <= MAX_SUB:
-                yield name, z.read(i)
+    """(name, bytes) for each .srt in a zip, or for the .srt itself."""
+    if jellytidy.has_type(path, {'.srt'}):
+        return [(path.name, path.read_bytes())] if path.stat().st_size <= MAX_SUB else []
+    if not jellytidy.has_type(path, {'.zip'}):
+        raise Unclear('not a .zip or .srt file')
+    found = []
+    with zipfile.ZipFile(path) as archive:
+        for entry in archive.infolist():
+            name = entry.filename.rsplit('/', 1)[-1]
+            is_srt = name.lower().endswith('.srt') and not name.startswith('.')
+            if is_srt and entry.file_size <= MAX_SUB:
+                found.append((name, archive.read(entry)))
+    return found
+
 
 def identify(name, source):
     """(show, season, episode) from the subtitle's name, or from the zip's when it has no show name."""
-    ep = sb.episode(name)
-    if not ep:
+    episode = jellytidy.episode(name)
+    if not episode:
         return None
-    show = sb.show_name(ep[2])
+    show = jellytidy.show_name(episode.before)
     if not show:
-        m = sb.SEASONISH.search(source) or re.search(r'S\d+E\d+', source, re.I)
-        show = sb.show_name(source[:m.start()]) if m else ''
-    return (show, *ep[:2]) if show else None
+        numbers = jellytidy.SEASON.search(source) or re.search(r'S\d+E\d+', source, re.I)
+        show = jellytidy.show_name(source[:numbers.start()]) if numbers else ''
+    return (show, episode.season, episode.number) if show else None
+
 
 class Library:
-    def __init__(self, series):
-        self.shows = {d.name: d for d in series.iterdir() if d.is_dir()}
-        self.cache = {}
+    def __init__(self, shows):
+        self.folders = [folder for folder in shows.iterdir() if folder.is_dir()]
+        self.episodes = {}  # folder -> its videos, read when first needed
 
-    def videos(self, show, season, ep):
-        title, year = sb.key(show)
-        found = []
-        for name, folder in self.shows.items():
-            t, y = sb.key(name)
-            if t != title or (y and year and y != year):
-                continue
-            if name not in self.cache:
-                self.cache[name] = [(sb.episode(f.name)[:2], f) for f in sb.files_in(folder)
-                                    if f.suffix.lower() in sb.VIDEO and not f.name.startswith('.') and sb.episode(f.name)]
-            found += [f for n, f in self.cache[name] if n == (season, ep)]
-        return found
+    def videos(self, show, season, number):
+        """Every video of this episode."""
+        return [video for folder in self.folders if jellytidy.same_show(folder.name, show)
+                for episode, video in self.episodes_in(folder) if episode[:2] == (season, number)]
+
+    def episodes_in(self, folder):
+        if folder not in self.episodes:
+            videos = [f for f in jellytidy.files_in(folder) if jellytidy.is_visible_video(f)]
+            numbered = [(jellytidy.episode(video.name), video) for video in videos]
+            self.episodes[folder] = [(episode, video) for episode, video in numbered if episode]
+        return self.episodes[folder]
+
 
 def has_subtitles(video, language):
-    """Full subtitles in this language beside the video or inside it. Forced ones don't count."""
-    for f in video.parent.iterdir():
-        if f.suffix.lower() in sb.SUBS and f.stem.startswith(video.stem + '.'):
-            tag = sb.subtitle_tag(f, video, language)
+    """Whether it has full subtitles in this language. Forced ones, for a few lines only, don't count."""
+    return has_subtitle_file(video, language) or has_subtitle_track(video, language)
+
+
+def has_subtitle_file(video, language):
+    for file in video.parent.iterdir():
+        if jellytidy.has_type(file, jellytidy.SUBS) and file.stem.startswith(video.stem + '.'):
+            tag = jellytidy.subtitle_tag(file, video, language)
             if tag and 'forced' not in tag:
                 return True
-    return any(s['codec_type'] == 'subtitle' and sb.tags_of(s).get('language', '').lower() in sb.LANGUAGES[language]
-               and not s['disposition'].get('forced') for s in sb.probe(video)['streams'])
+    return False
 
-def place(video, versions, language, dry):
-    """Time every version against the video and write the best one. Returns a description."""
-    sound, results, why = loudness(video), [], []
-    for name, text in versions:
-        fit, speed, parts = align(cues(text), sound)
-        if fit < MIN_FIT or len(parts) > MAX_PARTS:
-            why.append("the timing doesn't match the audio (is it the right episode?)")
-        elif any(abs(s) > REACH - 1 for _, s in parts):
-            why.append(f'it is more than {REACH} seconds off')
-        else:
-            results.append((-round(fit, 1), name, text, speed, refine(cues(text), sound, speed, parts)))
-    if not results:
-        raise Unclear(why[0])
-    fit, name, text, speed, parts = min(results)
-    dst = video.with_name(f'{video.stem}.{language}.srt')
-    if dst.exists():
-        raise Unclear(f'already exists: {dst.name}')
-    if not dry:
-        tmp = dst.with_name(sb.TEMP + dst.name)
-        try:
-            tmp.write_text(retime(text, speed, parts), encoding='utf-8')
-            os.rename(tmp, dst)
-        finally:
-            tmp.unlink(missing_ok=True)
+
+def has_subtitle_track(video, language):
+    names = jellytidy.LANGUAGES[language]
+    return any(stream['codec_type'] == 'subtitle'
+               and jellytidy.tags_of(stream).get('language', '').lower() in names
+               and not stream['disposition'].get('forced')
+               for stream in jellytidy.probe(video)['streams'])
+
+
+# ---------------------------------------------------------------- Adding subtitles
+
+class Match(NamedTuple):
+    """A subtitle and the timing that fits it to the video."""
+    fit: float
+    name: str
+    text: str
+    speed: float
+    parts: list
+
+
+def match_to_sound(name, text, sound):
+    """The Match for one subtitle, or Unclear if it doesn't fit."""
     times = cues(text)
-    note = f'shifted {parts[0][1]:+.2f}s' + ''.join(
-        f', then {s:+.2f}s from {int(times[c][0] * speed + s) // 60}:{int(times[c][0] * speed + s) % 60:02d}' for c, s in parts[1:])
-    return f'{dst.name}\n         from {name}\n         {note}' + (f', speed x{speed:.4f}' if speed != 1 else '') + f' (fit {-fit})'
+    fit, speed, parts = align(times, sound)
+    if fit < MIN_FIT or len(parts) > MAX_PARTS:
+        raise Unclear("the timing doesn't match the audio (is it the right episode?)")
+    if any(abs(shift) > REACH - 1 for _, shift in parts):
+        raise Unclear(f'it is more than {REACH} seconds off')
+    return Match(round(fit, 1), name, text, speed, refine(times, sound, speed, parts))
+
+
+def best_match(video, versions):
+    """The version that fits the video's audio best."""
+    sound = loudness(video)
+    matches, problems = [], []
+    for name, text in versions:
+        try:
+            matches.append(match_to_sound(name, text, sound))
+        except Unclear as problem:
+            problems.append(problem)
+    if not matches:
+        raise problems[0]
+    return min(matches, key=lambda match: (-match.fit, match.name, match.text))
+
+
+def write_subtitle(target, text):
+    """Write under a temporary name first, so an interrupted run leaves no half file."""
+    temporary = target.with_name(jellytidy.TEMP + target.name)
+    try:
+        temporary.write_text(text, encoding='utf-8')
+        os.rename(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def describe_timing(match):
+    """For example: shifted +7.40s, then +8.20s from 21:05 (fit 12.3)"""
+    times = cues(match.text)
+    (_, first_shift), *changes = match.parts
+    description = f'shifted {first_shift:+.2f}s'
+    for cue, shift in changes:
+        minutes, seconds = divmod(int(times[cue][0] * match.speed + shift), 60)
+        description += f', then {shift:+.2f}s from {minutes}:{seconds:02d}'
+    if match.speed != 1:
+        description += f', speed x{match.speed:.4f}'
+    return f'{description} (fit {match.fit})'
+
+
+class SubtitleAdder:
+    def __init__(self, settings, files, dry_run):
+        self.language = settings.language
+        self.library = Library(settings.shows)
+        self.dry_run = dry_run
+        self.files_were_named = bool(files)
+        self.files = files or sorted(f for f in settings.subtitle_zips.glob('*')
+                                     if jellytidy.has_type(f, {'.zip'}))
+        self.versions = {}  # video -> [(subtitle name, text), ...]
+        self.added = 0
+        self.skipped = 0
+        self.left = 0
+
+    def run(self):
+        for path in self.files:
+            self.collect(path)
+        videos = sorted(self.versions)
+        with ThreadPoolExecutor(4) as pool:
+            futures = [pool.submit(self.add_subtitle, video) for video in videos]
+            try:
+                for video, future in zip(videos, futures):
+                    self.report_result(video, future)
+            finally:
+                for future in futures:
+                    future.cancel()  # after Ctrl-C, don't start the remaining videos
+        self.print_summary()
+
+    def collect(self, path):
+        """Match every subtitle in this file to the videos it is for."""
+        try:
+            subtitles = read_subs(path)
+            if not subtitles:
+                raise Unclear('no .srt subtitles in it')
+        except (OSError, zipfile.BadZipFile, RuntimeError, NotImplementedError, Unclear) as problem:
+            self.leave_if_named(path.name, problem)
+            return
+        for name, raw in subtitles:
+            self.collect_subtitle(name, raw, path.stem)
+
+    def collect_subtitle(self, name, raw, source):
+        wanted = identify(name, source)
+        if not wanted:
+            self.leave_if_named(name, 'cannot tell which show and episode this is')
+            return
+        videos = self.library.videos(*wanted)
+        if not videos:
+            self.leave_if_named(name, 'no matching episode in your library')
+            return
+        text = decode(raw).replace('\r\n', '\n').replace('\r', '\n')
+        if len(cues(text)) < MIN_CUES:
+            self.leave(name, 'too few lines to time it (forced or incomplete subtitles?)')
+        elif not is_language(text, self.language):
+            self.leave(name, f'not in the chosen language ({self.language})')
+        else:
+            for video in videos:
+                self.versions.setdefault(video, []).append((name, text))
+
+    def add_subtitle(self, video):
+        """Write the best subtitle for this video. Runs in a thread, so it prints and counts nothing.
+
+        Returns the lines to report, or None if the video already has subtitles."""
+        try:
+            if has_subtitles(video, self.language):
+                return None
+            match = best_match(video, self.versions[video])
+            target = video.with_name(f'{video.stem}.{self.language}.srt')
+            if target.exists():
+                raise Unclear(f'already exists: {target.name}')
+            if not self.dry_run:
+                write_subtitle(target, retime(match.text, match.speed, match.parts))
+            return target.name, f'from {match.name}', describe_timing(match)
+        except FileNotFoundError:
+            raise Unclear('ffmpeg is not installed')
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise Unclear(f'could not process this video: {type(error).__name__}')
+
+    def report_result(self, video, future):
+        try:
+            lines = future.result()
+        except Unclear as problem:
+            self.leave(video.name, problem)
+            return
+        if lines:
+            self.added += 1
+            jellytidy.report('WOULD ADD' if self.dry_run else 'ADDED', *lines)
+        else:
+            self.skipped += 1
+
+    def leave(self, what, reason):
+        self.left += 1
+        jellytidy.report('LEFT', what, reason)
+
+    def leave_if_named(self, what, reason):
+        """Unrelated files are normal in a downloads folder, so only mention those the user named."""
+        if self.files_were_named:
+            self.leave(what, reason)
+
+    def print_summary(self):
+        if self.skipped:
+            jellytidy.report('SKIP', f'{self.skipped} episode(s) already have subtitles ({self.language})')
+        summary = f'{"Would add" if self.dry_run else "Added"} {self.added} subtitle(s).'
+        if self.left:
+            summary += f' {self.left} left for you to check.'
+        print(summary)
+
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('files', nargs='*', type=Path, metavar='FILE', help='.zip or .srt files (default: the zips in subtitle_zips)')
-    ap.add_argument('-n', '--dry-run', action='store_true', help='measure and report, write nothing')
-    ap.add_argument('--config', type=Path, default=sb.CONFIG, metavar='FILE', help='settings file (default: ~/.config/jellytidy/config.ini)')
-    a = ap.parse_args()
-    settings = sb.load_settings(a.config)
-    if not a.files and not settings.subtitle_zips:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('files', nargs='*', type=Path, metavar='FILE',
+                        help='.zip or .srt files (default: the zips in subtitle_zips)')
+    parser.add_argument('-n', '--dry-run', action='store_true', help='measure and report, write nothing')
+    parser.add_argument('--config', type=Path, default=jellytidy.CONFIG, metavar='FILE',
+                        help='settings file (default: ~/.config/jellytidy/config.ini)')
+    args = parser.parse_args()
+
+    settings = jellytidy.load_settings(args.config)
+    if not args.files and not settings.subtitle_zips:
         sys.exit('Set subtitle_zips in your settings, or name the files to use.')
-    language = settings.language
-    library, left, jobs, skipped = Library(settings.shows), 0, {}, set()
+    SubtitleAdder(settings, args.files, args.dry_run).run()
 
-    def leave(what, why):
-        nonlocal left
-        left += 1
-        print(f'  LEFT   {what}\n         {why}', flush=True)
-
-    files = a.files or sorted(p for p in settings.subtitle_zips.glob('*') if p.suffix.lower() == '.zip')
-    for path in files:
-        try:
-            if path.suffix.lower() not in ('.zip', '.srt'):
-                raise Unclear('not a .zip or .srt file')
-            found = list(read_subs(path))
-            if a.files and not found:
-                raise Unclear('no .srt subtitles in it')
-        except (OSError, zipfile.BadZipFile, RuntimeError, NotImplementedError, Unclear) as e:
-            if a.files:
-                leave(path.name, str(e))
-            continue
-        for name, raw in found:
-            who = identify(name, path.stem)
-            videos = library.videos(*who) if who else []
-            if not videos:
-                if a.files:
-                    leave(name, 'no matching episode in your library' if who else 'cannot tell which show and episode this is')
-                continue
-            text = decode(raw).replace('\r\n', '\n').replace('\r', '\n')
-            if len(cues(text)) < MIN_CUES:
-                leave(name, 'too few lines to time it (forced or incomplete subtitles?)')
-            elif not is_language(text, language):
-                leave(name, f'not in the chosen language ({language})')
-            else:
-                for v in videos:
-                    jobs.setdefault(v, []).append((name, text))
-
-    def work(video):
-        try:
-            if has_subtitles(video, language):
-                return 'skip', ''
-            return 'ok', place(video, jobs[video], language, a.dry_run)
-        except Unclear as e:
-            return 'left', str(e)
-        except FileNotFoundError:
-            return 'left', 'ffmpeg is not installed'
-        except (OSError, subprocess.CalledProcessError) as e:
-            return 'left', f'could not process this video: {type(e).__name__}'
-
-    done, order = 0, sorted(jobs)
-    with ThreadPoolExecutor(4) as pool:
-        for video, (state, note) in zip(order, pool.map(work, order)):
-            if state == 'ok':
-                done += 1
-                print(f'  {"WOULD ADD" if a.dry_run else "ADDED"}  {note}', flush=True)
-            elif state == 'left':
-                leave(video.name, note)
-            else:
-                skipped.add(video)
-    if skipped:
-        print(f'  SKIP   {len(skipped)} episode(s) already have subtitles ({language})')
-    print(f'{"Would add" if a.dry_run else "Added"} {done} subtitle(s).' + (f' {left} left for you to check.' if left else ''))
 
 if __name__ == '__main__':
     main()
