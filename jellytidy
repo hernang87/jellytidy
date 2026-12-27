@@ -181,9 +181,17 @@ def content(f, info):
     """Everything a tag fix must not change."""
     h = subprocess.run(['ffmpeg', '-v', 'error', '-i', str(f), '-map', '0', '-c', 'copy', '-f', 'streamhash', '-hash', 'md5', '-'],
                        capture_output=True, text=True, check=True).stdout
+    # ffmpeg versions differ in the header and clock they write for MP4 text and data tracks; what is in the tracks still counts
+    loose = {str(s['index']) for s in info['streams'] if s.get('codec_name') in ('mov_text', 'bin_data') or s.get('codec_type') == 'data'}
+    h = [line for line in h.splitlines() if not ((m := re.match(r'#(?:extradata|tb) (\d+)', line)) and m[1] in loose)]
     streams = [(s.get('codec_name'), tags_of(s).get('language', 'und'), s['disposition'],
                 [d for d in s.get('side_data_list', [])]) for s in info['streams']]
-    return h, streams, [(c['start_time'], c['end_time'], tags_of(c).get('title')) for c in info['chapters']]
+    return h, streams, [(float(c['start_time']), float(c['end_time']), tags_of(c).get('title')) for c in info['chapters']]
+
+def same_content(a, b):
+    """Whether two content() results match. Some ffmpeg versions move chapter marks by one audio frame."""
+    return a[:2] == b[:2] and len(a[2]) == len(b[2]) and all(
+        t == u and abs(s - r) < 0.1 and abs(e - f) < 0.1 for (s, e, t), (r, f, u) in zip(a[2], b[2]))
 
 def tag_changes(f, info, show=None):
     """ffmpeg options needed to correct the tags; empty when they are already right."""
@@ -230,7 +238,7 @@ def fix_tags(src, dst, show=None):
                        capture_output=True, text=True, check=True)
         new = probe(tmp)
         drift = abs(float(info['format']['duration']) - float(new['format']['duration']))
-        if drift > 0.5 or content(src, info) != content(tmp, new):
+        if drift > 0.5 or not same_content(content(src, info), content(tmp, new)):
             return False, 'tags not fixed: the corrected copy was not identical, so the original was kept'
         if tag_changes(src, new, show):
             return False, 'tags not fixed: this file does not accept them'

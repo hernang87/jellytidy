@@ -10,13 +10,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        python: ['3.9', '3.13']
+        include:  # each system also brings a different ffmpeg version
+          - {os: ubuntu-24.04, python: '3.9'}
+          - {os: ubuntu-latest, python: '3.13'}
+          - {os: macos-latest, python: '3.9'}
+          - {os: macos-latest, python: '3.13'}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
       - name: Install ffmpeg and lsof (Linux)
@@ -28,3 +31,4 @@ jobs:
       - run: ffmpeg -version && lsof -v
       - run: python test_jellytidy.py
       - run: python test_jellytidy_subs.py
+        if: ${{ !cancelled() }}

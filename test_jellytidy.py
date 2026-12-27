@@ -309,7 +309,7 @@ class Tags(Base):
         t = sb.tags_of(info['format'])
         self.assertEqual((t.get('title', ''), t['show'], t['season_number'], t['episode_sort']), ('', 'Show', season, ep))
         orig = self.made[f.suffix]
-        self.assertEqual(sb.content(f, info), sb.content(orig, sb.probe(orig)))
+        self.assertTrue(sb.same_content(sb.content(f, info), sb.content(orig, sb.probe(orig))))
         self.assertEqual([p for p in self.root.rglob(sb.TEMP + '*')], [])
 
     def test_episode_tags_fixed_and_content_identical(self):
@@ -359,12 +359,32 @@ class Tags(Base):
         real, calls = sb.content, []
         def differs(f, info):
             calls.append(f)
-            return real(f, info), len(calls)
+            return [len(calls)], *real(f, info)[1:]
         with mock.patch.object(sb, 'content', differs):
             self.assertIn('original was kept', self.run_it())
         f = self.root / 'Shows/Show/Season 03/Show.S03E01.mkv'
         self.assertEqual(f.read_bytes(), self.made['.mkv'].read_bytes())
         self.assertEqual(len(self.tree_names()), 1)
+
+    def test_what_counts_as_identical(self):
+        a = ['0, 10, abc'], [('h264', 'und', {}, [])], [(0.0, 60.0, 'Intro'), (60.0, 90.0, 'End')]
+        moved = lambda by: (a[0], a[1], [(s + by, e + by, t) for s, e, t in a[2]])
+        self.assertTrue(sb.same_content(a, moved(0.023)))
+        for b in (moved(0.5), (['0, 10, xyz'], *a[1:]), (a[0], [('h264', 'spa', {}, [])], a[2]), (*a[:2], a[2][:1]),
+                  (*a[:2], [(0.0, 60.0, 'Other'), a[2][1]])):
+            self.assertFalse(sb.same_content(a, b))
+
+    def test_changed_subtitle_text_is_noticed(self):
+        for ext, codec in ('.mkv', 'srt'), ('.mp4', 'mov_text'):
+            with self.subTest(ext):
+                (self.base / 'o.srt').write_text('1\n00:00:00,000 --> 00:00:01,000\nOtra\n')
+                other = self.base / f'o{ext}'
+                subprocess.run(['ffmpeg', '-v', 'error', '-i', self.made[ext], '-i', self.base / 'o.srt', '-map', '0:v', '-map', '0:a',
+                                '-map', '1', '-map', '0:s:1', '-c', 'copy', '-c:s', codec, other], check=True)
+                a, b = (sb.content(f, sb.probe(f))[0] for f in (self.made[ext], other))
+                rows = [[line for line in h if line.startswith('2,')] for h in (a, b)]
+                self.assertEqual([len(r) for r in rows], [1, 1])
+                self.assertNotEqual(*rows)
 
     def test_still_sorts_without_ffmpeg(self):
         self.video('Show.S03E01.mkv')
