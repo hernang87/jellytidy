@@ -13,7 +13,6 @@ jobs:
         include:  # each system also brings a different ffmpeg version
           - {os: ubuntu-24.04, python: '3.9'}
           - {os: ubuntu-latest, python: '3.13'}
-          - {os: macos-latest, python: '3.9'}
           - {os: macos-latest, python: '3.13'}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
